@@ -3,6 +3,13 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 
+import {
+  emptyPaidEventValues,
+  PaidEventFields,
+  PaidEventValues,
+  paidEventPayload,
+  validatePaidEvent,
+} from '@/components/events/PaidEventFields';
 import { createEvent, getEvents } from '@/services/events.services';
 import { RerraEvent } from '@/types/event';
 
@@ -24,6 +31,7 @@ interface CreateFormState {
   location: string;
   capacity: string;
   interestOptions: string;
+  paid: PaidEventValues;
 }
 
 const emptyForm: CreateFormState = {
@@ -34,6 +42,7 @@ const emptyForm: CreateFormState = {
   location: '',
   capacity: '',
   interestOptions: 'Small chops\nYam fries & sauce\nPeppered beef\nPeppered chicken\nEverything!',
+  paid: emptyPaidEventValues,
 };
 
 function slugify(value: string): string {
@@ -87,6 +96,12 @@ export default function EventsPage() {
       return;
     }
 
+    const paidError = validatePaidEvent(form.paid);
+    if (paidError) {
+      setFormError(paidError);
+      return;
+    }
+
     try {
       setIsSubmitting(true);
       setFormError('');
@@ -102,6 +117,7 @@ export default function EventsPage() {
           .split('\n')
           .map((line) => line.trim())
           .filter(Boolean),
+        ...paidEventPayload(form.paid),
       });
 
       setForm(emptyForm);
@@ -200,6 +216,13 @@ export default function EventsPage() {
               />
             </div>
           </div>
+
+          <PaidEventFields
+            values={form.paid}
+            onChange={(changes) =>
+              setForm((prev) => ({ ...prev, paid: { ...prev.paid, ...changes } }))
+            }
+          />
 
           <div style={fieldStyle}>
             <label>&quot;What are you most excited to try?&quot; options (one per line)</label>

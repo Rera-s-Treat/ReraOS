@@ -1,6 +1,10 @@
+import { PaymentMethod } from './order';
+
 export type EventStatus = 'DRAFT' | 'PUBLISHED' | 'CLOSED' | 'CANCELLED' | 'COMPLETED';
 
 export type RsvpAttendanceStatus = 'PENDING' | 'CONFIRMED' | 'ATTENDED' | 'NO_SHOW' | 'CANCELLED';
+
+export type RsvpPaymentStatus = 'NOT_REQUIRED' | 'PENDING' | 'PAID' | 'EXPIRED';
 
 export interface EventRsvp {
   id: string;
@@ -13,6 +17,11 @@ export interface EventRsvp {
   hearAboutUs?: string | null;
   interests: string[];
   attendanceStatus: RsvpAttendanceStatus;
+  paymentStatus: RsvpPaymentStatus;
+  amountDue?: string | null;
+  holdExpiresAt?: string | null;
+  paidAt?: string | null;
+  paymentMethod?: PaymentMethod | null;
   feedback?: string | null;
   feedbackRating?: number | null;
   createdAt: string;
@@ -32,6 +41,10 @@ export interface RerraEvent {
   status: EventStatus;
   interestOptions: string[];
   dismissCount: number;
+  isPaid: boolean;
+  ticketPrice?: string | null;
+  paymentInstructions?: string | null;
+  holdDays: number;
   createdAt: string;
   updatedAt: string;
   _count?: { rsvps: number };
@@ -50,12 +63,18 @@ export interface CreateEventPayload {
   rsvpOpen?: boolean;
   status?: EventStatus;
   interestOptions?: string[];
+  isPaid?: boolean;
+  ticketPrice?: number;
+  paymentInstructions?: string;
+  holdDays?: number;
 }
 
 export type UpdateEventPayload = Partial<CreateEventPayload>;
 
 export interface UpdateRsvpPayload {
   attendanceStatus?: RsvpAttendanceStatus;
+  paymentStatus?: RsvpPaymentStatus;
+  paymentMethod?: PaymentMethod;
   numberAttending?: number;
   feedback?: string;
   feedbackRating?: number;

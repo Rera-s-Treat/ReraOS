@@ -9,7 +9,9 @@ import {
   IsInt,
   IsNotEmpty,
   IsOptional,
+  IsNumber,
   IsString,
+  Max,
   Min,
 } from 'class-validator';
 
@@ -72,4 +74,36 @@ export class CreateEventDto {
   @IsArray()
   @IsString({ each: true })
   interestOptions?: string[];
+
+  @ApiPropertyOptional({ example: true, default: false, description: 'Guests pay to attend' })
+  @IsOptional()
+  @IsBoolean()
+  isPaid?: boolean;
+
+  @ApiPropertyOptional({ example: 10000, description: 'Price per guest, in naira. Required for paid events.' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  ticketPrice?: number;
+
+  @ApiPropertyOptional({
+    example: 'Bank: PalmPay\nAccount name: Rera\'s Treat\nAccount number: 9060229398',
+    description: 'How guests should pay. Falls back to the business bank account if empty.',
+  })
+  @IsOptional()
+  @IsString()
+  paymentInstructions?: string;
+
+  @ApiPropertyOptional({
+    example: 7,
+    default: 7,
+    description: 'Days an unpaid RSVP holds its places before they are released',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  holdDays?: number;
 }

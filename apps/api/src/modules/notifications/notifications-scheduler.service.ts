@@ -9,6 +9,8 @@ import {
   NotificationDeliveryStatus,
   NotificationType,
   PaymentStatus,
+  RsvpAttendanceStatus,
+  RsvpPaymentStatus,
 } from '@prisma/client';
 
 import { PrismaService } from '../../common/prisma.service';
@@ -263,7 +265,15 @@ export class NotificationsSchedulerService {
         eventDate: { gte: start, lte: end },
       },
       include: {
-        rsvps: { where: { email: { not: null }, reminder3dSentAt: null } },
+        rsvps: {
+          where: {
+            email: { not: null },
+            reminder3dSentAt: null,
+            // Skip cancelled RSVPs and unpaid holds that have been released.
+            attendanceStatus: { not: RsvpAttendanceStatus.CANCELLED },
+            paymentStatus: { not: RsvpPaymentStatus.EXPIRED },
+          },
+        },
       },
     });
 
@@ -309,7 +319,15 @@ See you soon,
         eventDate: { gte: start, lte: end },
       },
       include: {
-        rsvps: { where: { email: { not: null }, reminderDaySentAt: null } },
+        rsvps: {
+          where: {
+            email: { not: null },
+            reminderDaySentAt: null,
+            // Skip cancelled RSVPs and unpaid holds that have been released.
+            attendanceStatus: { not: RsvpAttendanceStatus.CANCELLED },
+            paymentStatus: { not: RsvpPaymentStatus.EXPIRED },
+          },
+        },
       },
     });
 
