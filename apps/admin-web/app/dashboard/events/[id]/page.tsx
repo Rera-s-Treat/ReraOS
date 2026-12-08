@@ -1,6 +1,12 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import {
+  PaidEventFields,
+  PaidEventValues,
+  paidEventPayload,
+  validatePaidEvent,
+} from '@/components/events/PaidEventFields';
 import { useParams } from 'next/navigation';
 
 import {
@@ -35,6 +41,30 @@ interface FormState {
   rsvpOpen: boolean;
   status: EventStatus;
   interestOptions: string;
+  paid: PaidEventValues;
+}
+
+/** Whether an RSVP is currently taking up places (mirrors the API's rule). */
+function holdsPlaces(rsvp: EventRsvp, now = Date.now()): boolean {
+  if (rsvp.attendanceStatus === 'CANCELLED') return false;
+  if (rsvp.paymentStatus === 'EXPIRED') return false;
+  if (rsvp.paymentStatus === 'PENDING') {
+    return !!rsvp.holdExpiresAt && new Date(rsvp.holdExpiresAt).getTime() > now;
+  }
+  return true;
+}
+
+function formatNaira(amount: unknown): string {
+  return `₦${Number(amount ?? 0).toLocaleString()}`;
+}
+
+function formatShortDateTime(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }
 
 function toDatetimeLocal(iso?: string | null): string {
@@ -87,6 +117,12 @@ export default function EventDetailPage() {
         rsvpOpen: data.rsvpOpen,
         status: data.status,
         interestOptions: (data.interestOptions ?? []).join('\n'),
+        paid: {
+          isPaid: data.isPaid,
+          ticketPrice: data.ticketPrice ? String(Number(data.ticketPrice)) : '',
+          holdDays: String(data.holdDays ?? 7),
+          paymentInstructions: data.paymentInstructions ?? '',
+        },
       });
     } catch (err) {
       setError('Failed to load event');
@@ -105,6 +141,12 @@ export default function EventDetailPage() {
     e.preventDefault();
     if (!eventId || !form) return;
 
+    const paidError = validatePaidEvent(form.paid);
+    if (paidError) {
+      setSaveError(paidError);
+      return;
+    }
+
     try {
       setIsSaving(true);
       setSaveError('');
@@ -122,6 +164,7 @@ export default function EventDetailPage() {
           .split('\n')
           .map((line) => line.trim())
           .filter(Boolean),
+        ...paidEventPayload(form.paid),
       });
 
       setSavedAt(Date.now());
@@ -138,6 +181,8 @@ export default function EventDetailPage() {
     try {
       await updateRsvp(eventId, rsvp.id, {
         attendanceStatus: changes.attendanceStatus,
+        paymentStatus: changes.paymentStatus,
+        paymentMethod: changes.paymentMethod ?? undefined,
         numberAttending: changes.numberAttending,
         feedback: changes.feedback ?? undefined,
         feedbackRating: changes.feedbackRating ?? undefined,
@@ -198,7 +243,12 @@ export default function EventDetailPage() {
   }
 
   const rsvps = event.rsvps ?? [];
-  const totalAttending = rsvps.reduce((sum, r) => sum + r.numberAttending, 0);
+  // Places currently taken: excludes cancelled RSVPs and lapsed unpaid holds.
+  const totalAttending = rsvps
+    .filter((r) => holdsPlaces(r))
+    .reduce((sum, r) => sum + r.numberAttending, 0);
+  const unpaidCount = rsvps.filter((r) => r.paymentStatus === 'PENDING' && holdsPlaces(r)).length;
+  const paidCount = rsvps.filter((r) => r.paymentStatus === 'PAID').length;
 
   return (
     <div style={pageStyle}>
@@ -222,6 +272,11 @@ export default function EventDetailPage() {
             <strong>{totalAttending}</strong> attending
             {event.capacity ? ` / ${event.capacity} capacity` : ''}
           </div>
+          {event.isPaid && (
+            <div>
+              <strong>{paidCount}</strong> paid · <strong>{unpaidCount}</strong> awaiting payment
+            </div>
+          )}
           <div>
             <strong>{event.dismissCount}</strong> clicked &quot;Maybe later&quot;
           </div>
@@ -326,6 +381,13 @@ export default function EventDetailPage() {
           RSVPs open (turn off to stop accepting new responses)
         </label>
 
+        <PaidEventFields
+          values={form.paid}
+          onChange={(changes) =>
+            setForm((prev) => prev && { ...prev, paid: { ...prev.paid, ...changes } })
+          }
+        />
+
         <div style={fieldStyle}>
           <label>&quot;What are you most excited to try?&quot; options (one per line)</label>
           <textarea
@@ -373,6 +435,7 @@ export default function EventDetailPage() {
                   <th style={thStyle}>Name</th>
                   <th style={thStyle}>Contact</th>
                   <th style={thStyle}>Attending</th>
+                  {event.isPaid && <th style={thStyle}>Payment</th>}
                   <th style={thStyle}>Interests</th>
                   <th style={thStyle}>Dietary</th>
                   <th style={thStyle}>Heard via</th>
@@ -382,7 +445,12 @@ export default function EventDetailPage() {
               </thead>
               <tbody>
                 {rsvps.map((rsvp) => (
-                  <RsvpRow key={rsvp.id} rsvp={rsvp} onUpdate={handleRsvpUpdate} />
+                  <RsvpRow
+                    key={rsvp.id}
+                    rsvp={rsvp}
+                    showPayment={event.isPaid}
+                    onUpdate={handleRsvpUpdate}
+                  />
                 ))}
               </tbody>
             </table>
@@ -446,11 +514,71 @@ export default function EventDetailPage() {
   );
 }
 
-function RsvpRow({
+function PaymentCell({
   rsvp,
   onUpdate,
 }: {
   rsvp: EventRsvp;
+  onUpdate: (rsvp: EventRsvp, changes: Partial<EventRsvp>) => void;
+}) {
+  if (rsvp.paymentStatus === 'NOT_REQUIRED') return <span style={{ color: '#999' }}>—</span>;
+
+  if (rsvp.paymentStatus === 'PAID') {
+    return (
+      <span style={{ color: '#027a48', fontWeight: 600 }}>
+        Paid {formatNaira(rsvp.amountDue)}
+        <div style={paymentSubStyle}>
+          {rsvp.paymentMethod === 'CASH' ? 'Cash' : 'Transfer'}
+          {rsvp.paidAt ? ` · ${formatShortDateTime(rsvp.paidAt)}` : ''}
+        </div>
+      </span>
+    );
+  }
+
+  const lapsed = rsvp.paymentStatus === 'EXPIRED' || !holdsPlaces(rsvp);
+  const markPaid = (method: 'TRANSFER' | 'CASH') => {
+    if (window.confirm(`Mark ${rsvp.name}'s ${formatNaira(rsvp.amountDue)} as paid by ${method.toLowerCase()}? They'll get a confirmation message.`)) {
+      onUpdate(rsvp, { paymentStatus: 'PAID', paymentMethod: method });
+    }
+  };
+
+  return (
+    <div style={{ minWidth: 170 }}>
+      <span style={{ color: lapsed ? '#b42318' : '#b45309', fontWeight: 600 }}>
+        {lapsed ? 'Hold released' : 'Unpaid'} · {formatNaira(rsvp.amountDue)}
+      </span>
+      {!lapsed && rsvp.holdExpiresAt && (
+        <div style={paymentSubStyle}>Held until {formatShortDateTime(rsvp.holdExpiresAt)}</div>
+      )}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+        <button type="button" style={miniBtnStyle} onClick={() => markPaid('TRANSFER')}>
+          Paid · transfer
+        </button>
+        <button type="button" style={miniBtnStyle} onClick={() => markPaid('CASH')}>
+          Paid · cash
+        </button>
+        {lapsed && (
+          <button
+            type="button"
+            style={miniBtnStyle}
+            onClick={() => onUpdate(rsvp, { paymentStatus: 'PENDING' })}
+            title="Hold their places again for the event's hold period"
+          >
+            Hold again
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RsvpRow({
+  rsvp,
+  showPayment,
+  onUpdate,
+}: {
+  rsvp: EventRsvp;
+  showPayment: boolean;
   onUpdate: (rsvp: EventRsvp, changes: Partial<EventRsvp>) => void;
 }) {
   const [feedback, setFeedback] = useState(rsvp.feedback ?? '');
@@ -477,6 +605,11 @@ function RsvpRow({
           style={{ ...inputStyle, width: 64, padding: '8px 10px', fontSize: 13 }}
         />
       </td>
+      {showPayment && (
+        <td style={tdStyle}>
+          <PaymentCell rsvp={rsvp} onUpdate={onUpdate} />
+        </td>
+      )}
       <td style={tdStyle}>{rsvp.interests.join(', ') || '—'}</td>
       <td style={tdStyle}>{rsvp.dietaryNote || '—'}</td>
       <td style={tdStyle}>{rsvp.hearAboutUs || '—'}</td>
@@ -569,6 +702,25 @@ const selectSmallStyle: React.CSSProperties = {
   ...inputStyle,
   padding: '8px 10px',
   fontSize: 13,
+};
+
+const paymentSubStyle: React.CSSProperties = {
+  fontSize: 11,
+  color: '#666',
+  fontWeight: 400,
+  marginTop: 2,
+};
+
+const miniBtnStyle: React.CSSProperties = {
+  padding: '4px 8px',
+  fontSize: 11,
+  fontWeight: 600,
+  background: '#fff',
+  color: '#1C4A1C',
+  border: '1px solid #1C4A1C',
+  borderRadius: 6,
+  cursor: 'pointer',
+  whiteSpace: 'nowrap',
 };
 
 const checkboxRowStyle: React.CSSProperties = {
