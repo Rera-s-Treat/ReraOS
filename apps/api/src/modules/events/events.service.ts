@@ -6,13 +6,18 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import {
+  Event,
   EventStatus,
   NotificationCategory,
   NotificationType,
+  Prisma,
   RsvpAttendanceStatus,
+  RsvpPaymentStatus,
 } from '@prisma/client';
 
+import { PAYMENT_ACCOUNT } from '../../common/payment-account';
 import { PrismaService } from '../../common/prisma.service';
 import { CustomersService } from '../customers/customers.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -24,6 +29,61 @@ import { UpdateRsvpDto } from './dto/update-rsvp.dto';
 const rsvpInclude = { rsvps: { orderBy: { createdAt: 'desc' as const } } };
 const PUBLIC_SITE_ORIGIN = 'https://rerastreat.com.ng';
 const BREVO_CONTACTS_URL = 'https://api.brevo.com/v3/contacts';
+
+function formatNaira(amount: unknown): string {
+  return `₦${Number(amount).toLocaleString('en-NG')}`;
+}
+
+/** Bank details guests pay into: the event's own, else the business account. */
+function paymentDetailsFor(event: Pick<Event, 'paymentInstructions'>): string {
+  return (
+    event.paymentInstructions?.trim() ||
+    [
+      `Bank: ${PAYMENT_ACCOUNT.bankName}`,
+      `Account name: ${PAYMENT_ACCOUNT.accountName}`,
+      `Account number: ${PAYMENT_ACCOUNT.accountNumber}`,
+    ].join('\n')
+  );
+}
+
+/**
+ * When an unpaid RSVP stops holding its places: holdDays from now, or the
+ * start of the event if that comes first.
+ */
+function holdExpiryFor(event: Pick<Event, 'holdDays' | 'eventDate'>, from = new Date()): Date {
+  const expiry = new Date(from.getTime() + event.holdDays * 24 * 60 * 60 * 1000);
+  if (event.eventDate && event.eventDate > from && event.eventDate < expiry) {
+    return event.eventDate;
+  }
+  return expiry;
+}
+
+function formatHoldExpiry(date: Date): string {
+  return date.toLocaleString('en-NG', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Africa/Lagos',
+  });
+}
+
+/**
+ * RSVPs that take up places: not cancelled, and either free, paid, or unpaid
+ * but still inside their hold window.
+ */
+function placeHoldingRsvps(eventId: string): Prisma.EventRsvpWhereInput {
+  return {
+    eventId,
+    attendanceStatus: { not: RsvpAttendanceStatus.CANCELLED },
+    OR: [
+      { paymentStatus: { in: [RsvpPaymentStatus.NOT_REQUIRED, RsvpPaymentStatus.PAID] } },
+      { paymentStatus: RsvpPaymentStatus.PENDING, holdExpiresAt: { gt: new Date() } },
+    ],
+  };
+}
 
 function slugTag(slug: string): string {
   return slug.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
@@ -99,6 +159,8 @@ export class EventsService {
       throw new ConflictException('An event with this slug already exists');
     }
 
+    this.assertPaidEventHasPrice(dto.isPaid ?? false, dto.ticketPrice);
+
     return this.prisma.event.create({
       data: {
         title: dto.title,
@@ -111,8 +173,18 @@ export class EventsService {
         rsvpOpen: dto.rsvpOpen ?? true,
         status: dto.status ?? EventStatus.DRAFT,
         interestOptions: dto.interestOptions ?? [],
+        isPaid: dto.isPaid ?? false,
+        ticketPrice: dto.ticketPrice,
+        paymentInstructions: dto.paymentInstructions,
+        holdDays: dto.holdDays,
       },
     });
+  }
+
+  private assertPaidEventHasPrice(isPaid: boolean, ticketPrice: unknown) {
+    if (isPaid && !(Number(ticketPrice) > 0)) {
+      throw new BadRequestException('Set a ticket price for a paid event');
+    }
   }
 
   async updateEvent(id: string, dto: UpdateEventDto) {
@@ -129,6 +201,11 @@ export class EventsService {
         throw new ConflictException('An event with this slug already exists');
       }
     }
+
+    this.assertPaidEventHasPrice(
+      dto.isPaid ?? event.isPaid,
+      dto.ticketPrice !== undefined ? dto.ticketPrice : event.ticketPrice,
+    );
 
     return this.prisma.event.update({
       where: { id },
@@ -151,10 +228,44 @@ export class EventsService {
     const numberAttendingChanged =
       dto.numberAttending !== undefined && dto.numberAttending !== rsvp.numberAttending;
 
+    const data: Prisma.EventRsvpUpdateInput = { ...dto };
+    const becamePaid =
+      dto.paymentStatus === RsvpPaymentStatus.PAID &&
+      rsvp.paymentStatus !== RsvpPaymentStatus.PAID;
+
+    if (becamePaid) {
+      data.paidAt = new Date();
+      if (rsvp.attendanceStatus === RsvpAttendanceStatus.PENDING && !dto.attendanceStatus) {
+        data.attendanceStatus = RsvpAttendanceStatus.CONFIRMED;
+      }
+    } else if (
+      dto.paymentStatus === RsvpPaymentStatus.PENDING &&
+      rsvp.paymentStatus !== RsvpPaymentStatus.PENDING
+    ) {
+      // Re-holding an expired (or wrongly marked) RSVP starts a fresh hold.
+      data.holdExpiresAt = holdExpiryFor(rsvp.event);
+      data.paidAt = null;
+    }
+
+    // Unpaid guests on a paid event owe the ticket price for each guest.
+    if (
+      numberAttendingChanged &&
+      rsvp.event.isPaid &&
+      (dto.paymentStatus ?? rsvp.paymentStatus) !== RsvpPaymentStatus.PAID
+    ) {
+      data.amountDue = Number(rsvp.event.ticketPrice ?? 0) * dto.numberAttending!;
+    }
+
     const updated = await this.prisma.eventRsvp.update({
       where: { id: rsvpId },
-      data: dto,
+      data,
     });
+
+    if (becamePaid) {
+      void this.sendPaymentReceived(updated, rsvp.event).catch((error) =>
+        this.logger.error('RSVP payment confirmation failed', error as Error),
+      );
+    }
 
     if (dto.attendanceStatus === RsvpAttendanceStatus.ATTENDED && rsvp.email) {
       void this.syncBrevoTags(rsvp.email, rsvp.name, [
@@ -238,10 +349,13 @@ export class EventsService {
     return { success: true };
   }
 
-  /** Sum of numberAttending across all RSVPs for an event - the real headcount against capacity. */
+  /**
+   * Places taken: guests on RSVPs that aren't cancelled and are free, paid,
+   * or unpaid but still within their hold - the real headcount against capacity.
+   */
   private async getTotalAttending(eventId: string): Promise<number> {
     const result = await this.prisma.eventRsvp.aggregate({
-      where: { eventId },
+      where: placeHoldingRsvps(eventId),
       _sum: { numberAttending: true },
     });
     return result._sum.numberAttending ?? 0;
@@ -267,6 +381,10 @@ export class EventsService {
       interestOptions: event.interestOptions,
       capacity: event.capacity,
       spotsTaken,
+      isPaid: event.isPaid,
+      ticketPrice: event.isPaid ? Number(event.ticketPrice) : null,
+      holdDays: event.isPaid ? event.holdDays : null,
+      paymentDetails: event.isPaid ? paymentDetailsFor(event) : null,
     };
   }
 
@@ -302,6 +420,10 @@ export class EventsService {
       throw new BadRequestException('Please provide an email or phone number');
     }
 
+    const paid = event.isPaid;
+    const amountDue = paid ? Number(event.ticketPrice ?? 0) * requestedAttending : null;
+    const holdExpiresAt = paid ? holdExpiryFor(event) : null;
+
     const rsvp = await this.prisma.eventRsvp.create({
       data: {
         eventId: event.id,
@@ -312,6 +434,9 @@ export class EventsService {
         dietaryNote: dto.dietaryNote,
         hearAboutUs: dto.hearAboutUs,
         interests: dto.interests ?? [],
+        paymentStatus: paid ? RsvpPaymentStatus.PENDING : RsvpPaymentStatus.NOT_REQUIRED,
+        amountDue,
+        holdExpiresAt,
       },
     });
 
@@ -345,6 +470,9 @@ export class EventsService {
       message: [
         `${dto.name} just RSVP'd to ${event.title}.`,
         `Attending: ${dto.numberAttending ?? 1}`,
+        paid
+          ? `Payment: ${formatNaira(amountDue)} due by ${formatHoldExpiry(holdExpiresAt!)} (places held until then)`
+          : null,
         dto.email ? `Email: ${dto.email}` : null,
         dto.phone ? `Phone: ${dto.phone}` : null,
         dto.dietaryNote ? `Dietary note: ${dto.dietaryNote}` : null,
@@ -356,23 +484,62 @@ export class EventsService {
         .join('\n'),
     });
 
-    void this.sendRsvpConfirmation(rsvp.id, event, dto.name, dto.email).catch(
-      (error) =>
-        this.logger.error('RSVP confirmation email failed', error as Error),
+    void this.sendRsvpConfirmation(rsvp, event).catch((error) =>
+      this.logger.error('RSVP confirmation failed', error as Error),
     );
 
-    return rsvp;
+    return {
+      ...rsvp,
+      payment: paid
+        ? {
+            amountDue,
+            holdExpiresAt,
+            paymentDetails: paymentDetailsFor(event),
+          }
+        : null,
+    };
   }
 
   private async sendRsvpConfirmation(
-    rsvpId: string,
-    event: { title: string; eventDate: Date | null },
-    name: string,
-    email?: string | null,
+    rsvp: Pick<
+      Prisma.EventRsvpGetPayload<object>,
+      'id' | 'name' | 'email' | 'phone' | 'amountDue' | 'holdExpiresAt' | 'paymentStatus'
+    >,
+    event: Event,
   ): Promise<void> {
-    if (!email) return;
+    const awaitingPayment = rsvp.paymentStatus === RsvpPaymentStatus.PENDING;
 
-    const body = `Hi ${firstName(name)},
+    if (awaitingPayment && rsvp.phone) {
+      await this.notificationsService.sendSms(
+        rsvp.phone,
+        `Hi ${firstName(rsvp.name)}, your place at ${event.title} is held until ${formatHoldExpiry(rsvp.holdExpiresAt!)}. ` +
+          `Pay ${formatNaira(rsvp.amountDue)} to confirm: ${paymentDetailsFor(event).replace(/\n/g, ', ')}. ` +
+          `Use your name as the reference. — Rera's Treat`,
+      );
+    }
+
+    if (!rsvp.email) return;
+
+    const body = awaitingPayment
+      ? `Hi ${firstName(rsvp.name)},
+
+Your place at **${event.title}** is held for you. ✨
+
+**Here are the details:**
+
+**Date:** ${formatEventDate(event.eventDate)}
+**Time:** ${formatEventTime(event.eventDate)}
+
+**To confirm your place, please pay ${formatNaira(rsvp.amountDue)} by ${formatHoldExpiry(rsvp.holdExpiresAt!)}:**
+
+${paymentDetailsFor(event)}
+
+Please use your name as the payment reference. If we haven't received payment by then, your place will be released to someone else.
+
+We'll confirm as soon as your payment comes in.
+
+**Rera's Treat**`
+      : `Hi ${firstName(rsvp.name)},
 
 You're on the list. ✨
 
@@ -390,14 +557,89 @@ We'll see you there.
 **Rera's Treat**`;
 
     await this.notificationsService.sendEmail(
-      email,
-      `You're on the list — ${event.title}`,
+      rsvp.email,
+      awaitingPayment
+        ? `Your place is held — ${event.title}`
+        : `You're on the list — ${event.title}`,
       body,
     );
     await this.prisma.eventRsvp.update({
-      where: { id: rsvpId },
+      where: { id: rsvp.id },
       data: { confirmationSentAt: new Date() },
     });
+  }
+
+  private async sendPaymentReceived(
+    rsvp: Pick<Prisma.EventRsvpGetPayload<object>, 'name' | 'email' | 'phone' | 'numberAttending'>,
+    event: Event,
+  ): Promise<void> {
+    const guests = rsvp.numberAttending === 1 ? '1 place' : `${rsvp.numberAttending} places`;
+
+    if (rsvp.phone) {
+      await this.notificationsService.sendSms(
+        rsvp.phone,
+        `Hi ${firstName(rsvp.name)}, payment received! Your ${guests} at ${event.title} on ${formatEventDate(event.eventDate)} are confirmed. See you there. — Rera's Treat`,
+      );
+    }
+
+    if (rsvp.email) {
+      await this.notificationsService.sendEmail(
+        rsvp.email,
+        `You're confirmed — ${event.title}`,
+        `Hi ${firstName(rsvp.name)},
+
+We've received your payment. Your ${guests} at **${event.title}** are confirmed. 🎉
+
+**Date:** ${formatEventDate(event.eventDate)}
+**Time:** ${formatEventTime(event.eventDate)}
+
+We'll see you there.
+
+**Rera's Treat**`,
+      );
+    }
+  }
+
+  /**
+   * Hourly during opening hours (Lagos time): release unpaid holds whose time
+   * is up. Capacity already ignores them once expired; this marks them
+   * EXPIRED, tells the guest, and lets the admin know which places came back.
+   */
+  @Cron('0 8-22 * * *', { timeZone: 'Africa/Lagos' })
+  async expireUnpaidHolds(): Promise<void> {
+    const expired = await this.prisma.eventRsvp.findMany({
+      where: {
+        paymentStatus: RsvpPaymentStatus.PENDING,
+        holdExpiresAt: { lte: new Date() },
+      },
+      include: { event: true },
+    });
+    if (expired.length === 0) return;
+
+    await this.prisma.eventRsvp.updateMany({
+      where: { id: { in: expired.map((rsvp) => rsvp.id) } },
+      data: { paymentStatus: RsvpPaymentStatus.EXPIRED },
+    });
+
+    for (const rsvp of expired) {
+      const message = `Hi ${firstName(rsvp.name)}, we didn't receive payment for your place at ${rsvp.event.title}, so it has been released. If you'd still like to come, RSVP again and pay to confirm. — Rera's Treat`;
+      if (rsvp.phone) {
+        void this.notificationsService.sendSms(rsvp.phone, message).catch(() => undefined);
+      } else if (rsvp.email) {
+        void this.notificationsService
+          .sendEmail(rsvp.email, `Your held place was released — ${rsvp.event.title}`, message)
+          .catch(() => undefined);
+      }
+
+      await this.notificationsService.notifyAdmin({
+        type: NotificationType.EVENT_HOLD_EXPIRED,
+        category: NotificationCategory.SYSTEM,
+        title: `Unpaid hold released — ${rsvp.event.title}`,
+        message: `${rsvp.name}'s ${rsvp.numberAttending} place(s) for ${rsvp.event.title} were released: ${formatNaira(rsvp.amountDue)} wasn't paid by ${formatHoldExpiry(rsvp.holdExpiresAt!)}. If they've paid, mark the RSVP as paid to restore it.`,
+      });
+    }
+
+    this.logger.log(`Released ${expired.length} unpaid event hold(s).`);
   }
 
   private async sendRsvpUpdateEmail(

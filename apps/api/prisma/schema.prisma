@@ -419,6 +419,7 @@ enum NotificationType {
   NOTIFICATION_DELIVERY_FAILURE
   NEW_EVENT_RSVP
   EVENT_CAPACITY_WARNING
+  EVENT_HOLD_EXPIRED
   NEW_ORDER_REVIEW
   EMPLOYEE_BIRTHDAY_UPCOMING
   EVENT_RSVP_REMINDER_SENT
@@ -572,6 +573,13 @@ enum EventStatus {
   COMPLETED
 }
 
+enum RsvpPaymentStatus {
+  NOT_REQUIRED
+  PENDING
+  PAID
+  EXPIRED
+}
+
 enum RsvpAttendanceStatus {
   PENDING
   CONFIRMED
@@ -593,6 +601,14 @@ model Event {
   status          EventStatus @default(DRAFT)
   interestOptions String[]    @default([])
   dismissCount    Int         @default(0)
+
+  // Paid events: price is per guest. Unpaid RSVPs hold their places for
+  // holdDays (or until the event starts, if sooner), then stop counting
+  // towards capacity.
+  isPaid              Boolean  @default(false)
+  ticketPrice         Decimal? @db.Decimal(12, 2)
+  paymentInstructions String?
+  holdDays            Int      @default(7)
 
   rsvps           EventRsvp[]
 
@@ -618,6 +634,12 @@ model EventRsvp {
   interests        String[]              @default([])
 
   attendanceStatus RsvpAttendanceStatus  @default(PENDING)
+
+  paymentStatus    RsvpPaymentStatus     @default(NOT_REQUIRED)
+  amountDue        Decimal?              @db.Decimal(12, 2)
+  holdExpiresAt    DateTime?
+  paidAt           DateTime?
+  paymentMethod    PaymentMethod?
   feedback         String?
   feedbackRating   Int?
 
@@ -630,6 +652,7 @@ model EventRsvp {
 
   @@index([eventId])
   @@index([attendanceStatus])
+  @@index([paymentStatus, holdExpiresAt])
 }
 
 enum JournalStatus {
