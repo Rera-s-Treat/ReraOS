@@ -99,14 +99,18 @@ function formatEventDate(eventDate: Date | null): string {
     weekday: 'long',
     day: 'numeric',
     month: 'long',
+    timeZone: 'Africa/Lagos',
   });
 }
 
 function formatEventTime(eventDate: Date | null): string {
   if (!eventDate) return 'TBD';
+  // The server runs on UTC; show the time guests will actually see on the clock.
   return eventDate.toLocaleTimeString('en-NG', {
     hour: 'numeric',
     minute: '2-digit',
+    hour12: true,
+    timeZone: 'Africa/Lagos',
   });
 }
 
@@ -265,6 +269,20 @@ export class EventsService {
       void this.sendPaymentReceived(updated, rsvp.event).catch((error) =>
         this.logger.error('RSVP payment confirmation failed', error as Error),
       );
+      await this.notificationsService.notifyAdmin({
+        type: NotificationType.PAYMENT_RECEIVED,
+        category: NotificationCategory.PAYMENT,
+        title: `Event payment confirmed — ${rsvp.event.title}`,
+        message: [
+          `${rsvp.name} paid ${formatNaira(updated.amountDue)} for ${updated.numberAttending} place(s) at ${rsvp.event.title}.`,
+          `Method: ${updated.paymentMethod === 'CASH' ? 'Cash' : 'Bank transfer'}`,
+          rsvp.phone ? `Phone: ${rsvp.phone}` : null,
+          rsvp.email ? `Email: ${rsvp.email}` : null,
+          'The guest has been sent a confirmation.',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
     }
 
     if (dto.attendanceStatus === RsvpAttendanceStatus.ATTENDED && rsvp.email) {
@@ -516,6 +534,11 @@ export class EventsService {
           `Pay ${formatNaira(rsvp.amountDue)} to confirm: ${paymentDetailsFor(event).replace(/\n/g, ', ')}. ` +
           `Use your name as the reference. — Rera's Treat`,
       );
+    } else if (!awaitingPayment && rsvp.phone) {
+      await this.notificationsService.sendSms(
+        rsvp.phone,
+        `Hi ${firstName(rsvp.name)}, you're on the list for ${event.title} on ${formatEventDate(event.eventDate)} at ${formatEventTime(event.eventDate)}. See you there! — Rera's Treat`,
+      );
     }
 
     if (!rsvp.email) return;
@@ -573,12 +596,13 @@ We'll see you there.
     rsvp: Pick<Prisma.EventRsvpGetPayload<object>, 'name' | 'email' | 'phone' | 'numberAttending'>,
     event: Event,
   ): Promise<void> {
-    const guests = rsvp.numberAttending === 1 ? '1 place' : `${rsvp.numberAttending} places`;
+    const guests =
+      rsvp.numberAttending === 1 ? 'place is' : `${rsvp.numberAttending} places are`;
 
     if (rsvp.phone) {
       await this.notificationsService.sendSms(
         rsvp.phone,
-        `Hi ${firstName(rsvp.name)}, payment received! Your ${guests} at ${event.title} on ${formatEventDate(event.eventDate)} are confirmed. See you there. — Rera's Treat`,
+        `Hi ${firstName(rsvp.name)}, payment received! Your ${guests} confirmed for ${event.title} on ${formatEventDate(event.eventDate)}. See you there. — Rera's Treat`,
       );
     }
 
@@ -588,7 +612,7 @@ We'll see you there.
         `You're confirmed — ${event.title}`,
         `Hi ${firstName(rsvp.name)},
 
-We've received your payment. Your ${guests} at **${event.title}** are confirmed. 🎉
+We've received your payment. Your ${guests} confirmed for **${event.title}**. 🎉
 
 **Date:** ${formatEventDate(event.eventDate)}
 **Time:** ${formatEventTime(event.eventDate)}
@@ -597,6 +621,68 @@ We'll see you there.
 
 **Rera's Treat**`,
       );
+    }
+  }
+
+  /**
+   * Daily at 10:00 Lagos time: remind unpaid guests whose hold ends in the
+   * next 12-36 hours. Each hold falls in exactly one day's window, so every
+   * guest gets one reminder, roughly a day before their deadline - no
+   * "reminder sent" flag needed. Holds that start inside the window (very
+   * short holds) are skipped, since the guest has just been told.
+   */
+  @Cron('0 10 * * *', { timeZone: 'Africa/Lagos' })
+  async sendPaymentReminders(): Promise<void> {
+    const now = Date.now();
+    const due = await this.prisma.eventRsvp.findMany({
+      where: {
+        paymentStatus: RsvpPaymentStatus.PENDING,
+        attendanceStatus: { not: RsvpAttendanceStatus.CANCELLED },
+        holdExpiresAt: {
+          gt: new Date(now + 12 * 60 * 60 * 1000),
+          lte: new Date(now + 36 * 60 * 60 * 1000),
+        },
+        createdAt: { lte: new Date(now - 12 * 60 * 60 * 1000) },
+      },
+      include: { event: true },
+    });
+
+    for (const rsvp of due) {
+      const deadline = formatHoldExpiry(rsvp.holdExpiresAt!);
+      const details = paymentDetailsFor(rsvp.event);
+      try {
+        if (rsvp.phone) {
+          await this.notificationsService.sendSms(
+            rsvp.phone,
+            `Hi ${firstName(rsvp.name)}, a reminder: your place at ${rsvp.event.title} is held until ${deadline}. ` +
+              `Pay ${formatNaira(rsvp.amountDue)} to confirm: ${details.replace(/\n/g, ', ')}. ` +
+              `Already paid? WhatsApp 0912 480 0610 and we'll confirm. — Rera's Treat`,
+          );
+        }
+        if (rsvp.email) {
+          await this.notificationsService.sendEmail(
+            rsvp.email,
+            `Reminder: confirm your place — ${rsvp.event.title}`,
+            `Hi ${firstName(rsvp.name)},
+
+Just a reminder that your place at **${rsvp.event.title}** is held until **${deadline}**.
+
+**To confirm it, please pay ${formatNaira(rsvp.amountDue)} to:**
+
+${details}
+
+Please use your name as the payment reference. If you've already paid, thank you — we'll confirm shortly.
+
+**Rera's Treat**`,
+          );
+        }
+      } catch (error) {
+        this.logger.error(`Payment reminder to ${rsvp.name} failed`, error as Error);
+      }
+    }
+
+    if (due.length > 0) {
+      this.logger.log(`Sent ${due.length} event payment reminder(s).`);
     }
   }
 

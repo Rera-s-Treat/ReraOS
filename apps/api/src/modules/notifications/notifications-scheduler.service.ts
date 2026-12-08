@@ -46,14 +46,18 @@ function formatEventDate(eventDate: Date | null): string {
     weekday: 'long',
     day: 'numeric',
     month: 'long',
+    timeZone: 'Africa/Lagos',
   });
 }
 
 function formatEventTime(eventDate: Date | null): string {
   if (!eventDate) return 'TBD';
+  // The server runs on UTC; show the time guests will actually see on the clock.
   return eventDate.toLocaleTimeString('en-NG', {
     hour: 'numeric',
     minute: '2-digit',
+    hour12: true,
+    timeZone: 'Africa/Lagos',
   });
 }
 
